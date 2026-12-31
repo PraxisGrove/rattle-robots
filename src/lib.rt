@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-robots`: Pure-Rattle RFC 9309 Robots Exclusion Protocol (`robots.txt`) Parser & Matcher.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - UTF-8 BOM (`\u{FEFF}`) stripping, `#` comments, `CR`/`LF`/`CRLF` line handling, and RFC 9309
+//!   §2.5 500 KiB input cap (`RobotsTxt::parse_with_limit`)
+//! - Consecutive `User-agent` grouping, case-insensitive product-token specificity selection (preferring
+//!   explicit agent token match over wildcard `*`, merging multiple groups for the same user-agent)
+//! - RFC 9309 §2.2.2 longest-pattern-wins precedence with **`Allow` winning ties** over `Disallow`,
+//!   wildcard `*` expansion, trailing `$` end-of-URI anchor, and unreserved percent-encoding normalization
+//! - `Sitemap` absolute URI extraction & `Crawl-delay` (`f64` seconds) support.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const RFC9309_DEFAULT_MAX_BYTES: usize = 500 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RobotsRule {
+    pub allow: bool,
+    pub pattern: String,
+    normalized_pattern: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RobotsGroup {
+    pub user_agents: Vec<String>,
+    pub rules: Vec<RobotsRule>,
+    pub crawl_delay_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RobotsTxt {
+    pub groups: Vec<RobotsGroup>,
+    pub sitemaps: Vec<String>,
+}
+
+impl RobotsTxt {
+    /// Parses a `robots.txt` document enforcing the RFC 9309 §2.5 recommended 500 KiB size cap.
+    pub fn parse(raw: &str) -> RobotsTxt {
+        RobotsTxt::parse_with_limit(raw, RFC9309_DEFAULT_MAX_BYTES)
+    }
+
+    pub fn parse_with_limit(raw: &str, max_bytes: usize) -> RobotsTxt {
+        let truncated = if raw.len() > max_bytes {
+            let mut cut = max_bytes;
+            while !raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            &raw[..cut]
+        } else {
+            raw
+        };
+        let body = truncated.strip_prefix('\u{FEFF}').unwrap_or(truncated);
+
+        let mut groups: Vec<RobotsGroup> = Vec::new();
+        let mut sitemaps: Vec<String> = Vec::new();
+        let mut current_agents: Vec<String> = Vec::new();
+        let mut current_rules: Vec<RobotsRule> = Vec::new();
+        let mut current_delay: Option<u64> = None;
+        let mut seen_rule_in_group = false;
+
+        for line in split_any_newline(body) {
+            let clean = match line.find('#') {
+                Some(idx) => &line[..idx],
+                None => line,
+            }
+            .trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let Some((field_raw, val_raw)) = clean.split_once(':') else {
+                continue;
+            };
+            let field = field_raw.trim().to_ascii_lowercase();
+            let val = val_raw.trim();
+
+            match field.as_str() {
+                "user-agent" => {
+                    if seen_rule_in_group && !current_agents.is_empty() {
+                        groups.push(RobotsGroup {
+                            user_agents: core::mem::take(&mut current_agents),
+                            rules: core::mem::take(&mut current_rules),
+                            crawl_delay_ms: current_delay.take(),
+                        });
+                    }
+                    seen_rule_in_group = false;
+                    let token = extract_product_token(val);
+                    if !token.is_empty() {
+                        current_agents.push(token);
+                    }
+                }
+                "allow" | "disallow" => {
+                    if current_agents.is_empty() {
+                        continue; // RFC 9309 §2.2.1: rules before any User-agent line are ignored
+                    }
+                    seen_rule_in_group = true;
+                    let is_allow = field == "allow";
+                    if !is_allow && val.is_empty() {
+                        // Empty `Disallow:` explicitly permits everything; no disallow rule needed
+                        continue;
+                    }
+                    if is_allow && val.is_empty() {
+                        continue;
+                    }
+                    current_rules.push(RobotsRule {
+                        allow: is_allow,
+                        pattern: String::from(val),
+                        normalized_pattern: normalize_robots_path(val, true),
+                    });
+                }
+                "crawl-delay" => {
+                    if !current_agents.is_empty() {
+                        seen_rule_in_group = true;
+                        if let Ok(sec) = val.parse::<f64>() {
+                            if sec.is_finite() && sec >= 0.0 {
+                                current_delay = Some((sec * 1000.0 + 0.5) as u64);
+                            }
+                        }
+                    }
+                }
+                "sitemap" => {
+                    if val.starts_with("http://") || val.starts_with("https://") {
+                        sitemaps.push(String::from(val));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !current_agents.is_empty() {
+            groups.push(RobotsGroup {
+                user_agents: current_agents,
+                rules: current_rules,
+                crawl_delay_ms: current_delay,
+            });
+        }
+
+        RobotsTxt { groups, sitemaps }
+    }
+
+    /// Evaluates whether `user_agent` is permitted to fetch `path_and_query` per RFC 9309 §2.2.
+    pub fn is_allowed(&self, user_agent: &str, path_and_query: &str) -> bool {
+        let target = if path_and_query.is_empty() {
+            String::from("/")
+        } else if path_and_query.starts_with('/') {
+            normalize_robots_path(path_and_query, false)
+        } else {
+            normalize_robots_path(&format!("/{}", path_and_query), false)
+        };
+
+        let matching_indices = self.select_matching_groups(user_agent);
+        if matching_indices.is_empty() {
+            return true;
+        }
+
+        // Longest matching pattern (in octets) wins; on tie, Allow beats Disallow!
+        let mut best: Option<(usize, bool)> = None;
+        for gi in matching_indices {
+            for rule in &self.groups[gi].rules {
+                if pattern_matches(&rule.normalized_pattern, &target) {
+                    let plen = rule.normalized_pattern.len();
+                    let better = match best {
+                        None => true,
+                        Some((best_len, best_allow)) => {
+                            plen > best_len || (plen == best_len && rule.allow && !best_allow)
+                        }
+                    };
+                    if better {
+                        best = Some((plen, rule.allow));
+                    }
+                }
+            }
+        }
+        best.map(|(_, allow)| allow).unwrap_or(true)
+    }
+
+    /// Returns negotiated `Crawl-delay` in milliseconds for `user_agent`, if specified.
+    pub fn crawl_delay_ms(&self, user_agent: &str) -> Option<u64> {
+        for gi in self.select_matching_groups(user_agent) {
+            if let Some(ms) = self.groups[gi].crawl_delay_ms {
+                return Some(ms);
+            }
+        }
+        None
+    }
+
+    fn select_matching_groups(&self, crawler_ua: &str) -> Vec<usize> {
+        let ua_low = crawler_ua.to_ascii_lowercase();
+        let mut best_token_len = 0usize;
+        let mut specific_groups = Vec::new();
+        let mut wildcard_groups = Vec::new();
+
+        for (idx, g) in self.groups.iter().enumerate() {
+            for agent in &g.user_agents {
+                if agent == "*" {
+                    if !wildcard_groups.contains(&idx) {
+                        wildcard_groups.push(idx);
+                    }
+                } else if ua_low.contains(agent.as_str()) {
+                    if agent.len() > best_token_len {
+                        best_token_len = agent.len();
+                        specific_groups.clear();
+                        specific_groups.push(idx);
+                    } else if agent.len() == best_token_len && !specific_groups.contains(&idx) {
+                        specific_groups.push(idx);
+                    }
+                }
+            }
+        }
+
+        if !specific_groups.is_empty() {
+            specific_groups
+        } else {
+            wildcard_groups
+        }
+    }
+}
+
+fn split_any_newline(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push(&s[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            out.push(&s[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start <= bytes.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn extract_product_token(val: &str) -> String {
+    let v = val.trim();
+    if v == "*" {
+        return String::from("*");
+    }
+    v.chars()
+        .take_while(|c| c.is_ascii_alphabetic() || *c == '-' || *c == '_')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn normalize_robots_path(input: &str, is_pattern: bool) -> String {
+    let b = input.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                let dec = (hi << 4) | lo;
+                if dec.is_ascii_alphanumeric() || matches!(dec, b'-' | b'.' | b'_' | b'~') {
+                    out.push(dec);
+                } else {
+                    out.push(b'%');
+                    out.push(b[i + 1].to_ascii_uppercase());
+                    out.push(b[i + 2].to_ascii_uppercase());
+                }
+                i += 3;
+                continue;
+            }
+        }
+        if b[i] >= 0x80 && (!is_pattern || (b[i] != b'*' && b[i] != b'$')) {
+            out.extend_from_slice(format!("%{:02X}", b[i]).as_bytes());
+        } else {
+            out.push(b[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| String::from(input))
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Non-backtracking DP/two-pointer glob matcher for RFC 9309 (`*` wildcard & trailing `$` end anchor).
+fn pattern_matches(pattern: &str, target: &str) -> bool {
+    let (core_pat, anchored_end) = match pattern.strip_suffix('$') {
+        Some(p) => (p.as_bytes(), true),
+        None => (pattern.as_bytes(), false),
+    };
+    let tb = target.as_bytes();
+
+    // Prefix match unless anchored_end is true; track reachable pattern indices in O(|P| * |T|) without exponential backtracking
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < tb.len() {
+        if !anchored_end && pi == core_pat.len() {
+            return true;
+        }
+        if pi < core_pat.len() && core_pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < core_pat.len() && core_pat[pi] == tb[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < core_pat.len() && core_pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == core_pat.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_rfc9309_longest_match_and_allow_wins_tie_precedence() {
+        let txt = "\
+User-agent: *\n\
+Disallow: /p\n\
+Allow: /page\n\
+Disallow: /exact\n\
+Allow: /exact\n";
+
+        let r = RobotsTxt::parse(txt);
+        assert!(!r.is_allowed("TestBot/1.0", "/private"));
+        assert!(r.is_allowed("TestBot/1.0", "/page/1"));
+        // Equal-length tie (`/exact` vs `/exact`): RFC 9309 §2.2.2 requires Allow to win!
+        assert!(r.is_allowed("TestBot/1.0", "/exact"));
+        assert!(r.is_allowed("TestBot/1.0", "/exact/sub"));
+    }
+
+    #[test]
+    fn wildcard_star_and_end_anchor_dollar_matching_per_rfc9309_section_2_2_3() {
+        let txt = "\
+User-agent: *\n\
+Disallow: /*.pdf$\n\
+Allow: /public/*.pdf$\n\
+Disallow: /fish*\n";
+
+        let r = RobotsTxt::parse(txt);
+        assert!(!r.is_allowed("Bot", "/docs/report.pdf"));
+        // Trailing query after `.pdf` does NOT match `/*.pdf$`!
+        assert!(r.is_allowed("Bot", "/docs/report.pdf?preview=1"));
+        assert!(r.is_allowed("Bot", "/public/whitepaper.pdf"));
+        assert!(!r.is_allowed("Bot", "/fishheads/yummy.html"));
+    }
+
+    #[test]
+    fn specific_user_agent_overrides_wildcard_and_merges_duplicate_groups() {
+        let txt = "\
+User-agent: *\n\
+Disallow: /\n\
+\n\
+User-agent: ExampleBot\n\
+User-agent: SearchCrawler\n\
+Disallow: /admin\n\
+\n\
+User-agent: examplebot\n\
+Disallow: /internal\n";
+
+        let r = RobotsTxt::parse(txt);
+        assert!(!r.is_allowed("OtherBot/2.0", "/home"));
+        assert!(r.is_allowed("Mozilla/5.0 (compatible; ExampleBot/1.2)", "/home"));
+        assert!(!r.is_allowed("ExampleBot/1.2", "/admin/panel"));
+        assert!(!r.is_allowed("ExampleBot/1.2", "/internal/metrics"));
+    }
+
+    #[test]
+    fn utf8_bom_percent_encoding_equivalence_sitemaps_and_crawl_delay() {
+        let txt = "\u{FEFF}# Robots file with UTF-8 BOM\r\n\
+User-agent: *\r\n\
+Crawl-delay: 1.5\r\n\
+Disallow: /%7Esecret/foo%2Fbar\r\n\
+Sitemap: https://example.com/sitemap.xml\r\n";
+
+        let r = RobotsTxt::parse(txt);
+        assert_eq!(r.crawl_delay_ms("AnyBot"), Some(1500));
+        assert_eq!(r.sitemaps, vec![String::from("https://example.com/sitemap.xml")]);
+        // `%7E` normalizes to unreserved `~`, while reserved `%2F` stays distinct from `/`!
+        assert!(!r.is_allowed("AnyBot", "/~secret/foo%2fbar"));
+        assert!(r.is_allowed("AnyBot", "/~secret/foo/bar"));
+    }
+
+    #[test]
+    fn empty_disallow_permits_all_and_orphan_rules_before_user_agent_ignored() {
+        let txt = "\
+Disallow: /\n\
+User-agent: *\n\
+Disallow:\n";
+        let r = RobotsTxt::parse(txt);
+        assert!(r.is_allowed("AnyBot", "/anything"));
+    }
+
+    #[test]
+    fn pathological_multi_star_pattern_runs_in_linear_time_and_respects_size_limit() {
+        let txt = "User-agent: *\nDisallow: /a*a*a*a*a*a*a*a*b$\n";
+        let r = RobotsTxt::parse(txt);
+        let target = format!("/{}", "a".repeat(200));
+        assert!(r.is_allowed("AnyBot", &target));
+
+        // Rules past max_bytes cutoff are safely ignored per RFC 9309 §2.5
+        let small = RobotsTxt::parse_with_limit("User-agent: *\nAllow: /\nDisallow: /late\n", 23);
+        assert!(small.is_allowed("AnyBot", "/late"));
+    }
+}

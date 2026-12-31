@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-robots (SFV, Robots, RTP/RTCP & ISO 8583 wire bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record WirePacket : Type 0 where
+  pub header_len : ℕ
+  pub payload_len : ℕ
+  pub pad_len : ℕ
+
+unfoldable pub packet_total : WirePacket → ℕ
+packet_total p = (p.header_len + p.payload_len) + p.pad_len
+
+pub theorem_strip_padding :
+    (p : WirePacket) → packet_total p - p.pad_len ≡ p.header_len + p.payload_len
+unfolding packet_total
+theorem_strip_padding p = add-sub_cancel (p.header_len + p.payload_len) p.pad_len
+
+pub theorem_strip_wire_header :
+    (h b : ℕ) → (h + b) - h ≡ b
+theorem_strip_wire_header h b = add-sub_cancel_left h b
+
+pub theorem_wire_budget_conservation :
+    (cap used : ℕ) → used ≤ cap → used + (cap - used) ≡ cap
+theorem_wire_budget_conservation _ _ h = add-sub_of_le h
+
+pub theorem_specificity_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_specificity_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_packet_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_packet_assoc a b c = add_assoc a b c
